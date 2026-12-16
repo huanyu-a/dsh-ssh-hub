@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/huanyu-a/dsh-ssh-hub/compare/v0.2.1...v0.3.0) (2026-12-16)
+
+
+### Features
+
+* **tunnels:** verify live forwards, end invalid ones, gate routes ([804b7b6](https://github.com/huanyu-a/dsh-ssh-hub/commit/804b7b6c256458feb2a3283444fc1e814fe665b7))
+
 ## [0.2.1](https://github.com/huanyu-a/dsh-ssh-hub/compare/v0.2.0...v0.2.1) (2026-11-17)
 
 
