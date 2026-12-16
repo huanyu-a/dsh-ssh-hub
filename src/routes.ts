@@ -17,11 +17,14 @@ import { WebSocketServer } from 'ws'
 import type { WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { SshEngine } from './engine.ts'
 import { TerminalSessionRegistry } from './engine/terminal-sessions.ts'
-import { discoverExternalTunnels } from './engine/tunnel-discovery.ts'
+import { annotateOwnedHealth, discoverExternalTunnels } from './engine/tunnel-discovery.ts'
 import { readTunnelRemarks, setTunnelRemark } from './engine/tunnel-remarks.ts'
+import { terminateForward, terminateForwards } from './engine/tunnel-terminate.ts'
 import { readJsonBody, writeJson } from './http.ts'
 import { isLoopbackRequest } from './loopback.ts'
+import { admitRequest, type ConnectionFence, type ConnectionFenceSource } from './admission.ts'
 import { SSH_API, type HostPayload, type TerminalServerFrame } from './protocol.ts'
+import type { TunnelHealth, TunnelOrigin } from './protocol.ts'
 import type { DeployRunRow, LogSearchRow, MasterSecretPayload, MasterSecretResult, DeployHostRow, LogHostRow } from './protocol.ts'
 import type { ActivityHistory } from './activity/history.ts'
 import type { HostStore } from './store.ts'
@@ -154,6 +157,18 @@ export interface SshRoutesDeps {
   store: HostStore
   /** The engine (ops). */
   engine: SshEngine
+  /**
+   * The composition's `connection` fence, which decides who may call this route
+   * family at all — or a source that resolves it per request (the live
+   * binding may change when the authentication sub-service reloads; see
+   * `connection-fence.ts`).
+   *
+   * Optional because a composition can mount this plugin without the web UI.
+   * When it is absent every route answers 503 rather than trusting the loopback
+   * address alone: an unauthenticated surface must not be the fallback of a
+   * missing dependency. See `admission.ts`.
+   */
+  connection?: ConnectionFence | ConnectionFenceSource
   /** The monitoring loop (status readout). */
   monitor?: Monitor
   /** The metric store (history readout). */
@@ -212,14 +227,31 @@ const maxUploadBytes = deps.maxUploadBytes ?? MAX_UPLOAD_BYTES
   // staged files below are 0600; downloads are pre-created 0600 as well).
   mkdirSync(staging, { recursive: true, mode: 0o700 })
 
-  /** Guard helper: fence + method check. */
+  /** Guard helper: admission (composition fence + loopback fence) + method check. */
   const guard = (req: IncomingMessage, res: ServerResponse, method: string): boolean => {
-    if (!isLoopbackRequest(req)) {
-      writeJson(res, 403, { error: 'forbidden: loopback-only' })
+    const admission = admitRequest(req, deps.connection)
+    if (!admission.ok) {
+      writeJson(res, admission.status, { error: admission.error })
       return false
     }
     if (req.method !== method) {
       writeJson(res, 405, { error: `method not allowed: ${req.method}` })
+      return false
+    }
+    return true
+  }
+
+  /**
+   * The same admission for the one handler that dispatches on method itself
+   * (`SSH_API.hosts`). Written out rather than reached through {@link guard}
+   * because that handler answers GET and POST at one path, so the method check
+   * must not happen before its own dispatch — but the admission must, and it
+   * must be the same admission, or one route family would carry two rules.
+   */
+  const admitOnly = (req: IncomingMessage, res: ServerResponse): boolean => {
+    const admission = admitRequest(req, deps.connection)
+    if (!admission.ok) {
+      writeJson(res, admission.status, { error: admission.error })
       return false
     }
     return true
@@ -522,10 +554,7 @@ const maxUploadBytes = deps.maxUploadBytes ?? MAX_UPLOAD_BYTES
         // One handler per path (the webserver keyed route registry rejects
         // duplicate (kind, path)); dispatch by HTTP method here.
         const method = req.method ?? 'GET'
-        if (!isLoopbackRequest(req)) {
-          writeJson(res, 403, { error: 'forbidden: loopback-only' })
-          return
-        }
+        if (!admitOnly(req, res)) return
         const url = new URL(req.url ?? '/', 'http://localhost')
         if (method === 'GET') {
           writeJson(res, 200, { hosts: engine.list(queryParam(url, 'query')) })
@@ -720,8 +749,94 @@ const maxUploadBytes = deps.maxUploadBytes ?? MAX_UPLOAD_BYTES
           const managed = engine.listTunnels()
           // Forwards started outside this plugin (`ssh -N -L …`) are real and
           // were invisible: the tab only knew what it had created itself.
-          const external = await discoverExternalTunnels(managed, readTunnelRemarks())
-          writeJson(res, 200, { tunnels: [...managed, ...external] })
+          const discovered = await discoverExternalTunnels(managed, readTunnelRemarks())
+          // A plugin-owned tunnel reporting `forwarding` is not proof its channel
+          // works: the engine keeps the listener when the remote target refuses.
+          // Probing both kinds is what makes one table comparable.
+          const owned = await annotateOwnedHealth(managed)
+          writeJson(res, 200, {
+            tunnels: [...owned, ...discovered.tunnels],
+            // Which discovery sources could actually be read. "WSL unreadable"
+            // and "no WSL tunnels" are different answers and must not merge.
+            sources: discovered.sources,
+          })
+          return
+        }
+        // End one forward. Plugin-owned rows go through the engine, which
+        // closes a channel it owns; a discovered row is ended by terminating the
+        // process, with the guards in tunnel-terminate.ts.
+        if (action === 'end') {
+          const tunnelId = typeof body?.tunnelId === 'string' ? body.tunnelId : ''
+          const pid = typeof body?.pid === 'number' ? body.pid : undefined
+          const localPort = typeof body?.localPort === 'number' ? body.localPort : undefined
+          const origin = typeof body?.origin === 'string' ? (body.origin as TunnelOrigin) : undefined
+          const distro = typeof body?.distro === 'string' ? body.distro : undefined
+          // A plugin-owned tunnel must be stopped through its id; sending a pid
+          // for one would mean the caller is guessing, and an unguarded guess is
+          // how the wrong process gets signalled.
+          if (tunnelId !== '') {
+            const stopped = engine.stopTunnel(tunnelId)
+            writeJson(res, 200, { ok: stopped, stopped })
+            return
+          }
+          if (pid === undefined || localPort === undefined || origin === undefined) {
+            writeJson(res, 400, { error: 'pid, localPort and origin are required to end a discovered forward' })
+            return
+          }
+          // Same boundary check as `end-invalid`: the panel's dialog is not the
+          // gate, because this route answers any local script that asks.
+          if (body?.confirm !== true) {
+            writeJson(res, 400, { error: 'end requires confirm: true — it terminates a process this plugin does not own' })
+            return
+          }
+          const result = await terminateForward({ pid, localPort, origin, ...(distro === undefined ? {} : { distro }) })
+          writeJson(res, result.ok ? 200 : 409, { result })
+          return
+        }
+        // End every unhealthy forward in one pass: the batch an operator wants
+        // after a link drop. Selection is decided here, against a fresh scan,
+        // rather than in the browser — a row rendered five seconds ago can name
+        // a pid that has since been recycled.
+        //
+        // The two return counts are deliberately separate. Ending a discovered
+        // process and closing a channel this plugin owns are different acts with
+        // different failure modes, and one merged number would hide which one
+        // happened.
+        //
+        // `confirm` is checked here as well as in the tool, and not only in the
+        // panel's confirm() dialog: the route is reachable by any script on this
+        // machine, and a batch kill with no confirmation at the boundary that
+        // performs it would make the dialog decorative.
+        if (action === 'end-invalid') {
+          if (body?.confirm !== true) {
+            writeJson(res, 400, { error: 'end-invalid requires confirm: true — it terminates processes this plugin does not own' })
+            return
+          }
+          const managed = engine.listTunnels()
+          const owned = await annotateOwnedHealth(managed)
+          const discovered = await discoverExternalTunnels(managed, readTunnelRemarks())
+          const isUnhealthy = (health: TunnelHealth | undefined): boolean =>
+            health === 'broken' || health === 'flapping' || health === 'no-listener'
+          const externalInvalid = discovered.tunnels.filter(tunnel => tunnel.killable === true && isUnhealthy(tunnel.health))
+          const targets = externalInvalid.flatMap(tunnel => tunnel.pid === undefined
+            ? []
+            : [{
+                pid: tunnel.pid,
+                localPort: tunnel.localPort,
+                origin: tunnel.origin as TunnelOrigin,
+                ...(tunnel.distro === undefined ? {} : { distro: tunnel.distro }),
+              }])
+          const results = await terminateForwards(targets)
+          // A plugin-owned tunnel is closed through its own handle; the health
+          // verdict decides which ones, the same rule the external rows use.
+          const ownedInvalid = owned.filter(tunnel => tunnel.state === 'failed' || isUnhealthy(tunnel.health))
+          const stoppedOwned = ownedInvalid.filter(tunnel => engine.stopTunnel(tunnel.id)).length
+          writeJson(res, 200, {
+            ended: results.filter(result => result.ok).length,
+            stoppedOwned,
+            failed: results.filter(result => !result.ok),
+            considered: externalInvalid.length + ownedInvalid.length,
+          })
           return
         }
         if (action === 'start') {
@@ -960,8 +1075,12 @@ const maxUploadBytes = deps.maxUploadBytes ?? MAX_UPLOAD_BYTES
   const upgrade: WebUpgradeRoute = {
     path: SSH_API.terminal,
     handler: (req, socket, head) => {
-      if (!isLoopbackRequest(req)) {
-        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      // A terminal is the most privileged surface here (an interactive shell on
+      // a remote server), so it takes the same admission as the HTTP routes and
+      // refuses the same way, in the upgrade's own protocol.
+      const admission = admitRequest(req, deps.connection)
+      if (!admission.ok) {
+        socket.write(`HTTP/1.1 ${String(admission.status)} Forbidden\r\nConnection: close\r\n\r\n`)
         socket.destroy()
         return
       }

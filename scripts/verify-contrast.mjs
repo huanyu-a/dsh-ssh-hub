@@ -196,18 +196,22 @@ for (const skin of ['light', 'dark']) {
   const active = tabFill(skin, 10)
   const labelPrimary = token('--dsw-alias-label-primary', skin)
   const labelSecondary = token('--dsw-alias-label-secondary', skin)
-  const labelTertiary = token('--dsw-alias-label-tertiary', skin)
   const successText = mix(token('--dsw-alias-state-success-primary', skin), 60, labelPrimary)
   const errorText = mix(token('--dsw-alias-state-error-primary', skin), 60, labelPrimary)
+  const warnText = mix(token('--dsw-alias-state-warn-primary', skin), 60, labelPrimary)
 
   const checks = [
     ['title / active tab label', labelPrimary, chrome, 4.5],
     ['inactive tab label', labelSecondary, chrome, 4.5],
     ['active tab label on active fill', labelPrimary, active, 4.5],
     ['hover tab label on hover fill', labelSecondary, hover, 4.5],
-    ['external state (default) on chrome', labelTertiary, chrome, 3.0],
-    ['external state LIVE text', successText, chrome, 4.5],
-    ['external state DEAD text', errorText, chrome, 4.5],
+    // The tunnel health verdict: three text colours on the panel chrome. The
+    // raw state tokens are built for fills and measure 2.2–2.3:1 as glyphs on
+    // white, so each is pulled 40% toward the primary label first — that is the
+    // exact expression the stylesheet uses, reproduced here.
+    ['tunnel health healthy text', successText, chrome, 4.5],
+    ['tunnel health broken text', errorText, chrome, 4.5],
+    ['tunnel health flapping text', warnText, chrome, 4.5],
     ['active tab underline', token('--dsw-alias-brand-primary', skin), active, 3.0],
   ]
   for (const [label, fg, bg, floor] of checks) {

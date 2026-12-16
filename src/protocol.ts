@@ -145,6 +145,12 @@ export interface TransferProgress {
  * exists on the machine (`ssh -N -L …` started by hand or by another tool).
  * Listing only our own forwards made a running tunnel look absent; the
  * external row is read-only because the process is not ours to kill.
+ *
+ * `health` is separate from `live` on purpose. `live` answers "does something
+ * accept a TCP connection on this port"; `health` answers "does a connection
+ * survive", which is the question an operator actually has. A forward whose SSH
+ * link died keeps accepting connections and dropping them a few milliseconds
+ * later, so it is `live:true` and `health:'broken'` at the same time.
  */
 export interface TunnelInfo {
   id: string
@@ -161,6 +167,42 @@ export interface TunnelInfo {
   pid?: number
   /** True when the local port actually accepts connections right now. */
   live?: boolean
+  /**
+   * Whether a connection to the local port survives (see {@link TunnelHealth}).
+   * `broken` is the state the old `live` flag could not express.
+   */
+  health?: TunnelHealth
+  /** Why the verdict was reached, in the vocabulary of {@link TunnelHealth}. */
+  healthDetail?: string
+  /**
+   * True when the local port is listening. False for a row that comes only
+   * from `~/.ssh/forwards.conf` with nothing behind it.
+   */
+  listening?: boolean
+  /**
+   * True when `~/.ssh/forwards.conf` declares this port but no process
+   * forwards it and nothing listens. Such a row has no process to end.
+   */
+  missing?: boolean
+  /**
+   * True when this row names a process that can be ended from this machine.
+   * False for plugin-owned rows (use the stop action) and for declared-but-
+   * absent rows (there is nothing to end).
+   */
+  killable?: boolean
+  /** Which discovery source produced this row. */
+  origin?: TunnelOrigin
+  /** Executable name of the owning process, when known. */
+  ownerName?: string
+  /** The WSL distro the declaring process lives in, for a WSL-sourced row. */
+  distro?: string
+  /**
+   * How many running processes declare this same local port. More than one is
+   * a defect worth naming: only a single one of them can ever serve a
+   * connection, and the rest are leftovers that keep a dead channel's listener
+   * alive. Present only when the count exceeds one.
+   */
+  contenders?: number
   /** The ssh option that created it ('-L', '-R' or '-D'), external forwards only. */
   kind?: 'local' | 'remote' | 'dynamic'
   /** Project or service name (e.g. from forwards.conf or user remark). */
@@ -182,6 +224,46 @@ export interface TunnelInfo {
    * not mistaken for one the operator typed.
    */
   customRemark?: boolean
+}
+
+/**
+ * Whether a local port forward is carrying traffic.
+ *
+ * Ordered from best to worst. The panel groups by it; the batch action selects
+ * the unhealthy tail.
+ */
+export type TunnelHealth =
+  /** Listening, and a connection stayed open through the probe's hold window. */
+  | 'healthy'
+  /** Listening, but the connection is dropped immediately: the channel is dead. */
+  | 'broken'
+  /** Some probes held, some dropped: the channel is real but not reliable. */
+  | 'flapping'
+  /** Nothing accepts a connection on the local port. */
+  | 'no-listener'
+  /** The probe could not run, so the state is genuinely unknown. */
+  | 'unknown'
+
+/** Which discovery source produced an external tunnel row. */
+export type TunnelOrigin = 'windows' | 'posix' | 'wsl' | 'relay' | 'declared'
+
+/**
+ * Whether one discovery source could be read at all.
+ *
+ * The distinction is the whole point: an unreadable WSL daemon and a machine
+ * with no WSL tunnels produce the same empty list of rows, and a panel that
+ * shows the second when it means the first is telling the operator there is
+ * nothing to find when it never looked.
+ */
+export interface TunnelSourceReport {
+  /** Which table was read ('windows-processes', 'wsl:Ubuntu', 'listeners', …). */
+  source: string
+  /** Whether the read succeeded. False means "unknown", never "empty". */
+  ok: boolean
+  /** Rows contributed. Meaningful only when `ok`. */
+  count: number
+  /** Why the read failed, when it did. */
+  detail?: string
 }
 
 /**

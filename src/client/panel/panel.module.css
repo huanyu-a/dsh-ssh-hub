@@ -927,6 +927,14 @@
   border-left-color: var(--dsw-alias-brand-primary);
 }
 
+/* "Part of the list could not be read." Neither an error of this request nor an
+   all-clear: the warn rail is how a partially blind scan announces itself instead
+   of returning a short list that reads as "nothing there". */
+.banner[data-kind='warn'] {
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 60%, var(--dsw-alias-label-primary));
+  border-left-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 60%, var(--dsw-alias-label-primary));
+}
+
 .empty,
 .loading {
   padding: 40px 16px;
@@ -1382,28 +1390,6 @@
   border-left-color: var(--ssh-ink-muted);
 }
 
-.tunnelState {
-  flex: none;
-  font-size: 11px;
-  color: var(--ssh-ink-muted);
-  white-space: nowrap;
-}
-
-/* The word says which state it is; colour only reinforces it.
-   These are TEXT, so they must clear 4.5:1 on BOTH skins. The raw
-   state-success (rgb(34,197,94)) and state-warn (rgb(245,158,11)) tokens are
-   built for fills and dots, not glyphs: as text they measure 2.28:1 and 2.15:1
-   on white. Pulling them 40% toward the primary label (black on the light skin,
-   near-white on the dark one) keeps the hue recognisable while lifting the
-   glyph well past 4.5:1 in both. */
-.tunnelState[data-live='true'] {
-  color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 60%, var(--dsw-alias-label-primary));
-}
-
-.tunnelState[data-live='false'] {
-  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 60%, var(--dsw-alias-label-primary));
-}
-
 .tunnelInfo {
   flex: 1;
   min-width: 0;
@@ -1482,14 +1468,147 @@
   gap: 6px;
 }
 
-.tunnelLabel {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* --- tunnel health ------------------------------------------------------------
+   The verdict is a WORD first and a colour second: a forward whose channel died
+   still accepts the local connection, so the panel must not let a green rail
+   (which only means "the process is up") speak for it. Every one of these paints
+   text, so every colour is pulled toward the primary label the same way the
+   older tunnelState pair was, keeping 4.5:1 on both skins. */
+
+.tunnelHealthBadge {
+  flex: none;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-secondary);
   white-space: nowrap;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 12.5px;
+}
+
+.tunnelHealthBadge[data-health='healthy'] {
+  color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 60%, var(--dsw-alias-label-primary));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary) 35%, var(--dsw-alias-border-l1));
+}
+
+.tunnelHealthBadge[data-health='broken'],
+.tunnelHealthBadge[data-health='no-listener'] {
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 60%, var(--dsw-alias-label-primary));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, var(--dsw-alias-border-l1));
+}
+
+.tunnelHealthBadge[data-health='flapping'] {
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 60%, var(--dsw-alias-label-primary));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 35%, var(--dsw-alias-border-l1));
+}
+
+/* The rail follows the verdict, not the process state: a dead channel on a live
+   process is still a broken forward. */
+.tunnelRow[data-health='broken'],
+.tunnelRow[data-health='no-listener'] {
+  border-left-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 60%, var(--dsw-alias-label-primary));
+}
+
+.tunnelRow[data-health='flapping'] {
+  border-left-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 60%, var(--dsw-alias-label-primary));
+}
+
+/* "3 processes declare this port" — a defect in its own right, and one the
+   operator cannot fix by ending a single row. */
+.tunnelContention {
+  flex: none;
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  color: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 60%, var(--dsw-alias-label-primary));
+  background: var(--dsw-alias-bg-layer-1);
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 35%, var(--dsw-alias-border-l1));
+  white-space: nowrap;
+}
+
+/* A row that cannot be ended here says why, rather than offering a dead button. */
+.tunnelHintTag {
+  flex: none;
+  font-size: 11px;
+  color: var(--ssh-ink-muted);
+  white-space: nowrap;
+}
+
+/* The one-line tally above the list: the operator's actual question ("is
+   anything broken?") answered before a single row is read. */
+.tunnelSummary {
+  flex: none;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+  white-space: nowrap;
+}
+
+.tunnelSummary[data-invalid='true'] {
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 60%, var(--dsw-alias-label-primary));
+}
+
+/* Two-state filter chip: the selected state is a filled pill so "invalid only"
+   is unmistakable, and colour is not the only difference (the label says which
+   is which). */
+.filterChip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--ssh-control-height);
+  box-sizing: border-box;
+  padding: 0 10px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary);
+  background: transparent;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--ssh-radius);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.filterChip:hover:not(:disabled) {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.filterChip:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.filterChip[data-selected='true'] {
+  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-alias-bg-layer-2);
+  border-color: var(--dsw-alias-border-l2);
+}
+
+/* Destructive actions (end a process) are separated from ordinary ones so a
+   mis-aimed click cannot land on "end" while aiming for "edit". */
+.dangerButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--ssh-control-height);
+  box-sizing: border-box;
+  padding: 0 12px;
+  font-size: 12px;
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 60%, var(--dsw-alias-label-primary));
+  background: var(--dsw-alias-bg-base);
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, var(--dsw-alias-border-l1));
+  border-radius: var(--ssh-radius);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.dangerButton:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, var(--dsw-alias-bg-base));
+}
+
+.dangerButton:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .formCard {

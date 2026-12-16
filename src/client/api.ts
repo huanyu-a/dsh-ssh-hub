@@ -32,6 +32,7 @@ import {
   type TransferProgress,
   type TransferStreamLine,
   type TunnelInfo,
+  type TunnelSourceReport,
 } from '../protocol.ts'
 import { tt } from './panel/helpers.ts'
 
@@ -438,14 +439,21 @@ export class SshApi {
   }
 
   // ------------------------------------------------------------- tunnel
-  async listTunnels(): Promise<TunnelInfo[]> {
+  /**
+   * Every forward on this machine, with health.
+   *
+   * `sources` reports which discovery tables could actually be read: a failed
+   * WSL scan and "no WSL tunnels" are different answers, and the panel must be
+   * able to show the difference instead of implying the list is complete.
+   */
+  async listTunnels(): Promise<{ tunnels: TunnelInfo[]; sources: TunnelSourceReport[] }> {
     const response = await fetch(SSH_API.tunnel, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ action: 'list' }),
     })
-    const body = await readJson<{ tunnels: TunnelInfo[] }>(response)
-    return body.tunnels
+    const body = await readJson<{ tunnels: TunnelInfo[]; sources?: TunnelSourceReport[] }>(response)
+    return { tunnels: body.tunnels, sources: body.sources ?? [] }
   }
 
   async startTunnel(options: { alias: string; remotePort: number; remoteHost?: string; localPort?: number; name?: string; description?: string }): Promise<TunnelInfo> {
@@ -506,6 +514,51 @@ export class SshApi {
     })
     const body = await readJson<{ stopped: number }>(response)
     return body.stopped
+  }
+
+  /**
+   * End one discovered forward by terminating the process behind it.
+   *
+   * Unlike {@link stopTunnel} this acts on a process the plugin does not own, so
+   * the server re-verifies that the pid still forwards that port immediately
+   * before signalling it. A refusal is reported rather than thrown, because
+   * "the process was already gone" is a normal outcome, not a failure of the UI.
+   */
+  async endTunnel(target: {
+    pid: number
+    localPort: number
+    origin: string
+    distro?: string
+  }): Promise<{ ok: boolean; failure?: string; detail?: string }> {
+    const response = await fetch(SSH_API.tunnel, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'end', ...target, confirm: true }),
+    })
+    const body = await readJson<{ result?: { ok: boolean; failure?: string; detail?: string } }>(response)
+    return body.result ?? { ok: false, failure: 'denied', detail: 'the server returned no result' }
+  }
+
+  /**
+   * End every unhealthy forward in one pass. The server picks the targets from
+   * a fresh scan, so a stale row cannot make the batch kill the wrong pid.
+   */
+  async endInvalidTunnels(): Promise<{ ended: number; stoppedOwned: number; failed: number; considered: number }> {
+    const response = await fetch(SSH_API.tunnel, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      // The server refuses the batch without `confirm`, so the operator's dialog
+      // and the check that performs the kill agree instead of the latter being
+      // decorative.
+      body: JSON.stringify({ action: 'end-invalid', confirm: true }),
+    })
+    const body = await readJson<{ ended: number; stoppedOwned: number; failed: unknown[]; considered: number }>(response)
+    return {
+      ended: body.ended,
+      stoppedOwned: body.stoppedOwned,
+      failed: Array.isArray(body.failed) ? body.failed.length : 0,
+      considered: body.considered,
+    }
   }
 
   // ------------------------------------------------------------ transfer

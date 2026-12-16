@@ -18,6 +18,7 @@ import type {} from '@deepseek-ai/cordis-plugin-timer'
 import { SshEngine } from './engine.ts'
 import { DEFAULT_CONNECT_TIMEOUT_MS } from './engine/connection-pool.ts'
 import { makeRoutes } from './routes.ts'
+import { liveConnectionFence } from './connection-fence.ts'
 import { HostStore, type SecretProtector } from './store.ts'
 import { sshClusterTool, sshDownloadTool, sshExecTool, sshListTool, sshTunnelTool, sshUploadTool } from './tools.ts'
 import { Inspector } from './inspect/inspection.ts'
@@ -65,8 +66,22 @@ export const name = 'ssh'
  * would leave a probe timer running after the plugin unloaded. Requiring it
  * makes a profile without the timer service fail to activate this row
  * instead of leaking timers.
+ *
+ * `connection` is listed as a *required* inject even though the route family
+ * tolerates its absence: without it the composition cannot authenticate anyone,
+ * so every route would answer 503 and the panel would be dead weight. Failing
+ * to activate with a clear reason is better than mounting a surface nothing can
+ * use. The route family keeps the optional path for headless compositions and
+ * for tests that exercise the fence's absence explicitly.
+ *
+ * `connection.authentication` is deliberately NOT listed here. The newer
+ * `connection.admit()` reads it and Cordis checks that nested access against
+ * the reader's inject, but the 0.2.2 line has no such sub-service and a hard
+ * inject would stop this plugin activating there. `liveConnectionFence()`
+ * injects it in a child fiber and reads `connection` through that context;
+ * see `connection-fence.ts`.
  */
-export const inject = ['webServer', 'tools', 'systemPrompt', 'timer']
+export const inject = ['webServer', 'tools', 'systemPrompt', 'timer', 'connection']
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -465,6 +480,12 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
   const { routes, upgrade, terminalSessions } = makeRoutes({
     store,
     engine,
+    // Who may call these endpoints at all. Read through a context that can
+    // also inject `connection.authentication` where the host provides it — the
+    // newer `connection.admit()` authenticates through that sub-service, and
+    // Cordis checks the nested access against the reader's inject. Lazy so it
+    // always reads the current binding. See connection-fence.ts / admission.ts.
+    connection: liveConnectionFence(ctx),
     monitor,
     metrics: metricStore,
     inspector,

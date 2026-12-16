@@ -7,10 +7,11 @@
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SshEngine } from './engine.ts'
-import type { ClusterResult, ExecResult, SshAuthKind, SshHostSummary, TunnelInfo } from './protocol.ts'
+import type { ClusterResult, ExecResult, SshAuthKind, SshHostSummary, TunnelHealth, TunnelInfo, TunnelOrigin } from './protocol.ts'
 import { redactCommand, redactOutput } from './security/redact.ts'
-import { discoverExternalTunnels } from './engine/tunnel-discovery.ts'
+import { annotateOwnedHealth, discoverExternalTunnels, type SourceReport } from './engine/tunnel-discovery.ts'
 import { readTunnelRemarks, setTunnelRemark } from './engine/tunnel-remarks.ts'
+import { terminateForward, terminateForwards } from './engine/tunnel-terminate.ts'
 import type { AuditRecorder } from './audit/recorder.ts'
 
 /** One text content block (the only render shape these tools emit). */
@@ -328,14 +329,18 @@ export function sshTunnelTool(engine: SshEngine, audit?: AuditRecorder) {
     name: 'ssh_tunnel',
     description: 'Manage local port-forward tunnels to a configured SSH host. Start a tunnel to reach a remote internal service (database, web UI, API) through 127.0.0.1 on this machine.',
     parameters: {
-      action: { type: 'string', required: true, enum: ['start', 'list', 'stop', 'stop-all', 'update', 'remark'], description: 'start / list / stop / stop-all / update (edit a plugin-owned tunnel) / remark (annotate a tunnel another process owns).' },
+      action: { type: 'string', required: true, enum: ['start', 'list', 'stop', 'stop-all', 'update', 'remark', 'end', 'end-invalid'], description: 'start / list / stop (a plugin-owned tunnel) / stop-all / update (edit a plugin-owned tunnel) / remark (annotate a tunnel another process owns) / end (terminate the process behind one discovered forward) / end-invalid (end every forward whose channel is dead).' },
       alias: { type: 'string', description: 'Host alias (required for start, optional for stop-all).' },
       remotePort: { type: 'integer', description: 'Port on the remote side (required for start; optional new value for update).' },
       remoteHost: { type: 'string', description: 'Remote host to forward to (default 127.0.0.1 — the server itself; optional new value for update).' },
-      localPort: { type: 'integer', description: 'Local listening port (default: auto-assigned; the identity of the forward for remark).' },
+      localPort: { type: 'integer', description: 'Local listening port (default: auto-assigned; the identity of the forward for remark and end).' },
       name: { type: 'string', description: 'Optional project or service name for this tunnel (e.g. redis, api). An empty string clears it for update/remark.' },
       description: { type: 'string', description: 'Optional remark or purpose for this tunnel. An empty string clears it for update/remark.' },
       tunnelId: { type: 'string', description: 'Tunnel id (required for stop).' },
+      pid: { type: 'integer', description: 'Owning process id of a discovered forward (required for end).' },
+      origin: { type: 'string', description: 'Discovery source of the forward to end, as reported by list (required for end).' },
+      distro: { type: 'string', description: 'WSL distro of the forward to end, as reported by list (required for a WSL-sourced row).' },
+      confirm: { type: 'boolean', description: 'Must be true for end / end-invalid. Terminating a process this plugin does not own is destructive and cannot be undone.' },
     },
     output: {
       schema: {
@@ -373,26 +378,75 @@ export function sshTunnelTool(engine: SshEngine, audit?: AuditRecorder) {
                 state: { type: 'string', enum: ['forwarding', 'connecting', 'failed'], required: true },
                 error: { type: 'string' },
                 startedAt: { type: 'integer', required: true },
-                source: { type: 'string', enum: ['plugin', 'external'] },
+              source: { type: 'string', enum: ['plugin', 'external'] },
                 pid: { type: 'integer' },
                 live: { type: 'boolean' },
                 kind: { type: 'string', enum: ['local', 'remote', 'dynamic'] },
+                health: { type: 'string', enum: ['healthy', 'broken', 'flapping', 'no-listener', 'unknown'] },
+                healthDetail: { type: 'string' },
+                listening: { type: 'boolean' },
+                missing: { type: 'boolean' },
+                killable: { type: 'boolean' },
+                origin: { type: 'string' },
+                ownerName: { type: 'string' },
+                distro: { type: 'string' },
                 name: { type: 'string' },
                 description: { type: 'string' },
               },
             },
           },
+          sources: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                source: { type: 'string', required: true },
+                ok: { type: 'boolean', required: true },
+                count: { type: 'integer', required: true },
+                detail: { type: 'string' },
+              },
+            },
+          },
           stopped: { type: 'integer' },
+          ended: { type: 'integer' },
+          failed: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                pid: { type: 'integer', required: true },
+                localPort: { type: 'integer', required: true },
+                origin: { type: 'string', required: true },
+                ok: { type: 'boolean', required: true },
+                failure: { type: 'string' },
+                detail: { type: 'string' },
+              },
+            },
+          },
           error: { type: 'string' },
         },
       },
-      render: (_args, value: { ok: boolean; tunnel?: TunnelInfo; tunnels?: TunnelInfo[]; stopped?: number; error?: string }) => {
+      render: (_args, value: { ok: boolean; tunnel?: TunnelInfo; tunnels?: TunnelInfo[]; sources?: SourceReport[]; stopped?: number; ended?: number; error?: string }) => {
         if (value.error !== undefined) return text(`tunnel error: ${value.error}`)
         if (value.tunnel !== undefined) {
           if (value.tunnel.state === 'failed') return text(`tunnel failed: ${value.tunnel.error ?? 'unknown error'}`)
           return text(`tunnel started: ${renderTunnel(value.tunnel)}`)
         }
-        if (value.tunnels !== undefined) return text(value.tunnels.length === 0 ? 'no active tunnels' : value.tunnels.map(renderTunnel).join('\n'))
+        if (value.tunnels !== undefined) {
+          if (value.tunnels.length === 0) return text('no active tunnels')
+          const rows = value.tunnels.map(renderTunnel)
+          // A source that could not be read means the list is not the whole
+          // truth; saying so is the difference between "nothing there" and
+          // "could not look".
+          const blind = (value.sources ?? []).filter(source => !source.ok)
+          if (blind.length > 0) {
+            rows.push(`partially blind: ${blind.map(source => `${source.source} unreadable (${source.detail ?? 'no reason given'})`).join('; ')}`)
+          }
+          return text(rows.join('\n'))
+        }
+        if (value.ended !== undefined) return text(`ended ${value.ended} forward(s)`)
         return text(`stopped ${value.stopped ?? 0} tunnel(s)`)
       },
     },
@@ -402,8 +456,9 @@ export function sshTunnelTool(engine: SshEngine, audit?: AuditRecorder) {
         // The same answer the panel gives: a forward started outside this
         // plugin is still a forward, and reporting "no active tunnels" while
         // one serves traffic sends the reader looking in the wrong place.
-        const external = await discoverExternalTunnels(managed, readTunnelRemarks())
-        return { ok: true, tunnels: [...managed, ...external] }
+        const discovered = await discoverExternalTunnels(managed, readTunnelRemarks())
+        const owned = await annotateOwnedHealth(managed)
+        return { ok: true, tunnels: [...owned, ...discovered.tunnels], sources: discovered.sources }
       }
       if (args.action === 'start') {
         if (args.alias === undefined || args.remotePort === undefined) {
@@ -475,6 +530,64 @@ export function sshTunnelTool(engine: SshEngine, audit?: AuditRecorder) {
       if (args.action === 'stop-all') {
         const stopped = engine.stopAllTunnels(args.alias)
         return { ok: true, stopped }
+      }
+      // Ending a forward this plugin does not own means terminating the process
+      // behind it: destructive, irreversible, and outside the plugin's ownership.
+      // The guards live in tunnel-terminate.ts (a verified forwarder of that
+      // exact port, re-checked right before the signal), but the caller must
+      // also say `confirm: true` so this can never be the silent default of a
+      // misspelled action.
+      if (args.action === 'end' || args.action === 'end-invalid') {
+        if (args.confirm !== true) {
+          return { ok: false, error: `${String(args.action)} requires confirm: true — it terminates a process this plugin does not own` }
+        }
+        if (args.action === 'end') {
+          if (args.pid === undefined || args.localPort === undefined || args.origin === undefined) {
+            return { ok: false, error: 'pid, localPort and origin are required for end (read them from list)' }
+          }
+          const result = await terminateForward({
+            pid: args.pid,
+            localPort: args.localPort,
+            origin: args.origin as TunnelOrigin,
+            ...(args.distro === undefined ? {} : { distro: args.distro }),
+          })
+          audit?.record('tunnel.stop', {
+            ok: result.ok,
+            targets: [`pid ${String(args.pid)}`],
+            summary: `end forward on port ${String(args.localPort)} (${args.origin})`,
+            detail: { pid: args.pid, localPort: args.localPort, failure: result.failure },
+          })
+          return result.ok
+            ? { ok: true, ended: 1 }
+            : { ok: false, error: `${result.failure ?? 'failed'}: ${result.detail ?? 'no detail'}` }
+        }
+        // The batch decides its own targets from a fresh scan, so it cannot act
+        // on a pid that a stale row named.
+        const managed = engine.listTunnels()
+        const discovered = await discoverExternalTunnels(managed, readTunnelRemarks())
+        const unhealthy = discovered.tunnels.filter(tunnel =>
+          tunnel.killable === true
+          && (tunnel.health === 'broken' || tunnel.health === 'flapping' || tunnel.health === 'no-listener'))
+        const results = await terminateForwards(unhealthy.flatMap(tunnel => tunnel.pid === undefined
+          ? []
+          : [{
+              pid: tunnel.pid,
+              localPort: tunnel.localPort,
+              origin: tunnel.origin as TunnelOrigin,
+              ...(tunnel.distro === undefined ? {} : { distro: tunnel.distro }),
+            }]))
+        const ok = results.filter(result => result.ok).length
+        audit?.record('tunnel.stop', {
+          ok: results.every(result => result.ok),
+          targets: unhealthy.map(tunnel => `pid ${String(tunnel.pid)}`),
+          summary: `end ${String(ok)} unhealthy forward(s)`,
+          detail: { ended: ok, failed: results.filter(result => !result.ok).length },
+        })
+        return {
+          ok: results.every(result => result.ok),
+          ended: ok,
+          failed: results.filter(result => !result.ok),
+        }
       }
       throw new Error(`unknown action '${String(args.action)}'`)
     },

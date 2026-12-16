@@ -134,6 +134,50 @@ SFTP、端口转发、并发集群执行、6 个 agent 工具。
 基座的 `exec`/`cluster` 输出原样回传，`env`、`cat /etc/shadow` 会把密钥带进对话记录。
 在引擎出口加一层可配脱敏器（默认开启，模式：密钥赋值行 / PEM 块 / 指定环境变量名）。
 
+**D9｜路由准入 = 「组合的登录态 fence」+「插件自己的 loopback fence」，两者都要。**
+
+这两件事证明的是**不同的事实**，而只有后者能守住「在远程执行命令」「结束进程」这类端点：
+
+| fence | 证明的事实 | 不证明的事实 |
+| --- | --- | --- |
+| `isLoopbackRequest`（插件自带） | 请求来自本机、非跨站 | **调用者是不是已登录的运维者** |
+| `connection.requestRejection` / `admit`（组合提供） | Host/Origin 可信 + 浏览器登录态（login-token cookie / API token） | 请求是否真的落在本机 loopback |
+
+实测缺陷（修复前，无任何 cookie）：
+
+```
+POST /api/dsh-ssh/tunnel {"action":"list"}   -> 200  完整隧道列表
+GET  /api/dsh-ssh/hosts                      -> 200  主机/端口/用户元数据
+GET  /api/sessions        （DSH 原生）        -> 401
+GET  /api/workspace       （DSH 原生）        -> 401
+```
+
+也就是说本机上任意进程都能读机群并驱动它——包括 P3-i 新加的「结束全部无效转发」（批量杀进程）。
+修法照官方 `dsh-host-open-in-app` 的模式：**先问组合的 fence，再走自己的 loopback fence**，
+准入逻辑集中在 `src/admission.ts` 一处，由所有路由与终端 upgrade 共用
+（只在一个调用方执行的规则不算规则）。
+
+三条硬约束：
+
+1. **fail closed**。`connection` 缺失（无 web UI 的组合）→ 503；fence 抛异常 → 503；
+   两种方法都不存在 → 503。「没人反对」不等于「有人担保」。
+2. **两种 API 形状都认**。逐版本读发布包核实：`requestRejection` 在整个 0.2.2 线存在
+   （rc.3–rc.5），到 **0.2.3-alpha.1/.2 被移除**，而 `admit(request)` 两条线都在、
+   返回同样的 `{rejection}` / `{peer}`。因此 gate 优先用前者、回退后者，
+   `engines.dsh` 保持 `>=0.2.2-rc.3`——把下限提到 `>=0.2.3` 反而会放进一个没有该方法的区间。
+
+   但自 0.2.3-alpha.1 起，`admit()` 内部会读 `connection.authentication` 子服务，
+   Cordis 按「读 `connection` 的那个上下文的 inject」校验这层嵌套访问：只 inject
+   `connection` 会得到 `cannot get property "connection.authentication" without inject`
+   （0.3.0-rc.2 实测，路由全部 503）。又不能把 `connection.authentication` 写进顶层
+   inject：0.2.2 线没有这个子服务，硬依赖会让插件在旧宿主上永远不激活。做法是
+   `src/connection-fence.ts`——挂一个 inject `connection.authentication` 的子 fiber，
+   该服务存在就用子上下文的 `connection`（每次请求惰性读取，子 fiber 异步激活且可重建），
+   不存在就退回插件自己的 ctx（0.2.2 的 `connection` 自带 fence，不读子服务）。
+3. **覆盖度要有测试**。`tests/route-admission.test.ts` 遍历 `makeRoutes()` 返回的**每一条**路由
+   断言拒绝，而不是挑一条测——原缺陷不是判定错，而是正确的判定没被应用到任何地方。
+   将来新增路由若漏掉 guard，这个测试会直接报出它的路径。
+
 ---
 
 ## 3. 迭代路线
@@ -408,10 +452,81 @@ Description 三列**全空**，却占掉约 40% 宽度，把「主机」和「�
 或别的工具起的 `ssh -N -L …`，它们在面板里完全不存在，于是「明明在转发」和「显示没有隧道」同时成立。
 
 `src/engine/tunnel-discovery.ts` 读取进程表（Windows `Get-CimInstance Win32_Process`，
-POSIX `ps -eo pid=,args=`），解析 `-L/-R/-D`（支持粘连写法、`[bind:]port:host:port`、
-IPv6 方括号），并对每个本地端口做 TCP 探测。外部条目以 `source:'external'` + `pid` +
-`live` 呈现：**可看不可停**（不是本插件的进程），`live:false` 明确写成「端口未监听」而不是隐藏。
-进程扫描按 6s 缓存，避免 5s 轮询每次都起进程。面板与 `ssh_tunnel` 工具走同一份结果。
+POSIX `ps -eo pid=,args=`，以及每个 WSL 发行版内的 `ps`），解析 `-L/-R/-D`（支持粘连写法、
+`[bind:]port:host:port`、IPv6 方括号），**同时**读取监听套接字表（`netstat -ano -p TCP` /
+`ss -ltnp`）并按 pid 归属。两张表各自独立，任一张读不到都记成 `ok:false` 的来源报告
+（`sources[]`），**不**退化成「没有隧道」。进程扫描 6s 缓存、WSL 枚举 60s 缓存（失败 30s 缓存），
+避免 5s 轮询每次都起进程；面板与 `ssh_tunnel` 工具走同一份结果。
+
+#### 3.3.1 「有效/无效」不能靠端口可连通判断（P3-j）
+
+这是本页最重要的一个修正。旧实现用「TCP 连得上本地端口」当作 `live`，而**这个判据恰好
+在最该报警的时候给绿灯**：SSH 链路断掉后，OpenSSH 的本地监听器仍然活着（它的生命周期绑定
+进程而不是通道），于是连接被 accept、随即在打开 channel 失败时关闭。实测本机四条约 9–18ms
+就断开的转发全部被判成 `live:true`，面板一片绿，而 `curl` 一个都连不通。
+
+现在改为**连接并保持**（`src/engine/tunnel-health.ts`）：连上后挂住 `HOLD_MS=250ms`，
+期间被关闭即「通道已断」。单次探测不够——死转发十次里有一次能侥幸撑过窗口（channel 与
+teardown 竞态），所以取 3 次采样、按多数判定，实测 15 个端口连续三轮分类完全稳定。
+
+| 判定 | 含义 | 面板文案 |
+|---|---|---|
+| `healthy` | 全部采样都撑过窗口 | 正常转发 |
+| `broken` | 全部连上但立刻断开 | 通道已断（SSH 链路死 / 远端拒绝） |
+| `flapping` | 多数撑住 | 通道不稳 |
+| `no-listener` | 一次都没连上 | 端口未监听 |
+| `unknown` | 探测本身跑不起来 | 状态未知（**不算无效**） |
+
+`unknown` 不计入无效：探测失败不是故障证据，把它并入会让「结束全部无效」变成基于猜测的
+破坏性操作。探测只做 TCP connect + disconnect，不发任何协议数据；结果按端口缓存 4s。
+
+#### 3.3.2 一行一个「进程×端口」，而不是一个端口一行
+
+同一端口可能被**多个进程**同时声明。本机实测就是三个 `ssh.exe`（pid 3276/4916/10024）
+各自声明同样四个端口，它们是重启循环留下的残骸——而这正是要结束的「无效隧道」。
+若按端口归并，只能看到 4 行、结束其中一行后端口仍被另外两个占着，「批量结束」永远做不完。
+因此按 `(pid, localPort)` 建行，并在行上给出 `contenders: 3`（「3 个进程同时声明此端口」）。
+
+#### 3.3.3 三种「看起来能结束、其实不能」的行
+
+| `origin` | 是什么 | 为什么不能 kill |
+|---|---|---|
+| `relay` | 端口被中转进程（`wslrelay`/`wslhost`）持有，声明它的 `ssh` 在 WSL 里 | 杀掉中转进程不会关闭隧道，还会影响该中转承载的其它流量 |
+| `declared` | 只存在于 `~/.ssh/forwards.conf`，既无进程也无监听 | 没有进程可结束；这一行本身就是在报告「该有的隧道不见了」 |
+| `plugin` | 本插件自己建的 | 走 `stop`（关闭自己持有的 channel），不是杀进程 |
+
+只有 `windows`/`posix`/`wsl` 三类才是「终止进程 = 结束隧道」。判定函数
+`isEndableOrigin()` 与 `tunnelRow.killable` 同源，面板不给假按钮。
+
+#### 3.3.4 结束别人的进程：四道闸（P3-k）
+
+`src/engine/tunnel-terminate.ts`。这是插件里唯一**不可撤销且伸到自身所有权之外**的操作，
+所以四道闸都设在模块里而不是某个调用方——面板与 agent 工具是两个调用方，只在一个地方
+执行的规则不算规则。
+
+1. **只认已发现的转发者**：pid 必须出现在当前扫描里，且*确实转发该端口*；不在集合里就拒绝，
+   而不是「抱着希望杀一下」。
+2. **动手前重新核验**：pid 会被回收，产生该行的扫描可能已经过去几十秒，所以在发信号前
+   绕过缓存重新扫描一次；pid 已不再转发该端口就放弃。这条堵的正是「pid 被无关进程复用」。
+3. **绝不动自己**：`process.pid`、pid 0/1/4（Windows 上 4 是内核）一律拒绝——为了关一条隧道
+   而干掉宿主 DSH 进程是荒唐的。
+4. **WSL pid 在自己的发行版里发信号**：WSL 有独立进程命名空间，那里的 pid 42 与 Windows 的
+   pid 42 是两个无关进程；按 Windows pid 发信号是教科书级误杀。WSL 目标按发行版进程表核验，
+   再用 `wsl.exe -d <distro> --exec kill` 终止。
+
+批量结束后端按**新鲜扫描**自选目标，因此浏览器里渲染了 5 秒的旧行不可能让批量去杀一个已被
+复用的 pid；结果逐目标返回，一个被保护的目标不会把整批拖成一次未核验的 kill。
+`ssh_tunnel` 的 `end`/`end-invalid` 额外要求显式 `confirm: true`，并写审计日志
+（`tunnel.stop`，actor 区分 user/agent）。
+
+#### 3.3.5 措辞按已证实的事实分层
+
+- 「通道已断」与「端口未监听」分开说：前者端口在监听但传不过去，后者根本没在听，
+  修法不同（前者查 SSH 链路/远端服务，后者查进程与绑定）。
+- 「WSL 读不到」与「WSL 里没有隧道」分开说：来源读失败时面板顶部出 warn banner 列出
+  失败来源与原因（本机 `wsl.exe` 返回 `spawn EPERM`），而不是给一份看起来完整的短列表。
+- 「本插件建的」与「别人的进程」分开说：`source`/`origin` 决定右栏是可点的「结束」还是一个
+  说明为什么不能点的标签。
 
 ---
 

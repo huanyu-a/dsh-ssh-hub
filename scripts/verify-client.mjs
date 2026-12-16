@@ -300,10 +300,19 @@ const UI_CLASSES = [
   'hostsTable', 'tagList', 'tag', 'actions', 'actionLinks', 'actionLink', 'connectButton',
   // the terminal keyboard-interactive auth surface (TerminalTab)
   'modalCard', 'modalHeader',
-  // tunnel rows: the external-forward state readout (TunnelsTab)
-  'tunnelRow', 'tunnelState',
+  // tunnel rows: the row itself plus the health verdict that replaced the old
+  // reachability-only state label (a forward can be reachable and dead).
+  'tunnelRow', 'tunnelHealthBadge',
   // the row's edit/stop cluster and the "typed by an operator" name tag
   'tunnelActions', 'tunnelRemarkTag',
+  // health: the verdict badge and the "N processes declare this port" tag. Both
+  // are how a broken forward stops looking healthy, so losing either to a typo
+  // would silently bring the original bug back.
+  'tunnelHealthBadge', 'tunnelContention',
+  // the tally line and the invalid-only filter
+  'tunnelSummary', 'filterChip',
+  // the destructive end action (single row and batch)
+  'dangerButton',
 ]
 for (const name of UI_CLASSES) {
   if (!bundleText.includes(`"${name}": "${name}_`)) {
