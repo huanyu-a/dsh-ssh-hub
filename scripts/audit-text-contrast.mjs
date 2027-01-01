@@ -13,53 +13,17 @@
  * Run: node scripts/audit-text-contrast.mjs
  */
 
-import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs'
-import { join } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { readThemeStylesheet } from './theme-sheet.mjs'
 
-/** Pull design-platform.css out of the installed Electron archive. */
-function themeSheet() {
-  const candidates = [
-    join(process.env.LOCALAPPDATA ?? '', 'Programs/DeepSeek Harness/resources/app.asar'),
-  ].filter(path => path !== '' && existsSync(path))
-  for (const asar of candidates) {
-    let fd
-    try {
-      fd = openSync(asar, 'r')
-      const pre = Buffer.alloc(16)
-      readSync(fd, pre, 0, 16, 0)
-      const headerSize = pre.readUInt32LE(4)
-      const jsonLen = pre.readUInt32LE(12)
-      const json = Buffer.alloc(jsonLen)
-      readSync(fd, json, 0, jsonLen, 16)
-      const head = JSON.parse(json.toString('utf8'))
-      const dataStart = 8 + headerSize
-      const files = []
-      ;(function walk(node, prefix) {
-        for (const [name, value] of Object.entries(node.files ?? {})) {
-          const full = `${prefix}/${name}`
-          if (value.files !== undefined) walk(value, full)
-          else if (value.offset !== undefined) files.push({ path: full, size: value.size, offset: Number(value.offset) })
-        }
-      })(head, '')
-      const target = files.find(file => file.path.endsWith('dsh-client-ui-theme/src/styles/design-platform.css'))
-      if (target === undefined) continue
-      const buf = Buffer.alloc(target.size)
-      readSync(fd, buf, 0, target.size, dataStart + target.offset)
-      return buf.toString('utf8')
-    } catch {
-      continue
-    } finally {
-      if (fd !== undefined) closeSync(fd)
-    }
-  }
-  return undefined
-}
-
-const THEME = themeSheet()
-if (THEME === undefined) {
+/** Pull design-platform.css from the installed DSH (any platform or DSH_APP_ASAR). */
+const theme = readThemeStylesheet()
+if (theme === undefined) {
   console.error('SKIP  cannot read the installed theme; contrast was NOT verified')
+  console.error('      (this is a failure to verify, not a pass; set DSH_APP_ASAR to your app.asar path)')
   process.exit(2)
 }
+const THEME = theme.css
 
 /**
  * Strip block comments before parsing.

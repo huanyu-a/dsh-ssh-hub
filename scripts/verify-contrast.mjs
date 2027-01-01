@@ -17,69 +17,21 @@
  * Exits non-zero on any pair below its threshold in either skin.
  */
 
-import { closeSync, existsSync, openSync, readSync } from 'node:fs'
-import { join } from 'node:path'
+import { readThemeStylesheet } from './theme-sheet.mjs'
 
 /**
- * Locate the installed DSH theme stylesheet.
- *
  * The shipped theme is the only authority for what `--dsw-alias-*` resolves to,
- * and it lives inside the Electron archive. When the archive cannot be read
- * (a source checkout, a future layout), the audit reports that it did not run
- * rather than silently passing.
+ * and it lives inside the installed Electron archive (Windows / macOS / Linux,
+ * or `DSH_APP_ASAR` / `DSH_THEME_CSS`). When it cannot be read, the audit reports
+ * that it did not run rather than silently passing.
  */
-function findThemeSheet() {
-  const candidates = [
-    'C:/Users/WIN11/AppData/Local/Programs/DeepSeek Harness/resources/app.asar',
-    join(process.env.LOCALAPPDATA ?? '', 'Programs/DeepSeek Harness/resources/app.asar'),
-  ].filter(path => path !== '' && existsSync(path))
-  for (const asar of candidates) {
-    const text = extractFromAsar(asar)
-    if (text !== undefined) return text
-  }
-  return undefined
-}
-
-/** Pull design-platform.css out of an asar archive. */
-function extractFromAsar(path) {
-  let fd
-  try {
-    fd = openSync(path, 'r')
-    const pre = Buffer.alloc(16)
-    readSync(fd, pre, 0, 16, 0)
-    const headerSize = pre.readUInt32LE(4)
-    const jsonLen = pre.readUInt32LE(12)
-    const json = Buffer.alloc(jsonLen)
-    readSync(fd, json, 0, jsonLen, 16)
-    const head = JSON.parse(json.toString('utf8'))
-    const dataStart = 8 + headerSize
-    const files = []
-    ;(function walk(node, prefix) {
-      for (const [name, value] of Object.entries(node.files ?? {})) {
-        const full = `${prefix}/${name}`
-        if (value.files !== undefined) walk(value, full)
-        // Unpacked entries live outside the archive and carry no offset.
-        else if (value.offset !== undefined) files.push({ path: full, size: value.size, offset: Number(value.offset) })
-      }
-    })(head, '')
-    const target = files.find(file => file.path.endsWith('dsh-client-ui-theme/src/styles/design-platform.css'))
-    if (target === undefined) return undefined
-    const buf = Buffer.alloc(target.size)
-    readSync(fd, buf, 0, target.size, dataStart + target.offset)
-    return buf.toString('utf8')
-  } catch {
-    return undefined
-  } finally {
-    if (fd !== undefined) closeSync(fd)
-  }
-}
-
-const CSS = findThemeSheet()
-if (CSS === undefined) {
+const theme = readThemeStylesheet()
+if (theme === undefined) {
   console.error('SKIP  cannot read the installed DSH theme stylesheet, so contrast was NOT verified')
-  console.error('      (this is a failure to verify, not a pass)')
+  console.error('      (this is a failure to verify, not a pass; set DSH_APP_ASAR to your app.asar path)')
   process.exit(2)
 }
+const CSS = theme.css
 
 function declarationsFor(selector) {
   const out = {}
@@ -227,6 +179,7 @@ for (const skin of ['light', 'dark']) {
   }
 }
 
+console.log(`theme: ${theme.source}`)
 console.log('skin  pair                                    ratio  verdict')
 for (const row of rows) console.log(row)
 console.log(failures === 0 ? '\nCONTRAST OK  every painted pair clears its threshold in both skins' : `\nCONTRAST FAILURES: ${failures}`)

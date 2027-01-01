@@ -193,8 +193,9 @@ push 到 master
    └─ 同一次运行里：npm ci → typecheck/test/build/verify/pack → npm publish
 ```
 
-> **CI 里的门禁少一项**：`verify:contrast` 要读**已安装的** DSH 主题样式表，裸 runner 没有；
-> 脚本自己也拒绝在没有测量时说"通过"。所以它留作本地门禁，CI 跑其余全部项目。
+> **CI 里的门禁少一项**：`verify:contrast` 要读**已安装的** DSH 主题样式表（支持 Windows、macOS、
+> Linux 的标准安装路径，也可用 `DSH_APP_ASAR` 指定 `app.asar` 路径或用 `DSH_THEME_CSS` 指定样式表文件），
+> 裸 runner 没有安装 DSH；脚本自己也拒绝在没有测量时说"通过"。所以它留作本地门禁，CI 跑其余全部项目。
 >
 > **暂时没有 `--provenance`**：npm 的 sigstore 证明要求源仓库是公开的，私有仓库会被
 > `E422` 拒绝。可信发布本身不依赖它（OIDC 身份校验照做）。仓库转公开时把那个标志加回去即可，
@@ -343,9 +344,9 @@ src/
 scripts/
   verify-monitor.mjs    装好后对运行中的插件做端到端验收
   verify-ssh2-import.mjs 独立证明 ssh2 的 CJS 导入形式在真实 node 里可用
-  verify-contrast.mjs   双皮肤色彩对比度合规性检测
+  verify-contrast.mjs   双皮肤色彩对比度合规性检测（与 audit-text-contrast 共用 theme-sheet.mjs）
   render-preview.mjs    全视图端到端预览渲染与无盲区截图
-tests/                  441 个测试（30 个套件）
+tests/                  458 个测试（32 个套件，456 通过 / 2 跳过）
 ```
 
 ---
