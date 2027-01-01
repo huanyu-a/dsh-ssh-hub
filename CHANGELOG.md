@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/huanyu-a/dsh-ssh-hub/compare/v0.3.0...v0.3.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **monitor:** apply monitorIntervalMs and monitorChecks volatile updates ([5199a9e](https://github.com/huanyu-a/dsh-ssh-hub/commit/5199a9e984b38171370be79fa564455080a8bd99))
+* **timer:** support std:timer on DSH 0.4 and timer on 0.2/0.3 ([2e17bd0](https://github.com/huanyu-a/dsh-ssh-hub/commit/2e17bd0b716bb1f444eb3f1c2755a24c0e96ff32)), closes [#5](https://github.com/huanyu-a/dsh-ssh-hub/issues/5)
+
 ## [0.3.0](https://github.com/huanyu-a/dsh-ssh-hub/compare/v0.2.1...v0.3.0) (2026-12-16)
 
 
