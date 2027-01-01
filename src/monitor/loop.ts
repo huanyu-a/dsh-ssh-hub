@@ -14,9 +14,11 @@
  *   stack: the next tick is skipped, not queued. Fifty hosts with a slow
  *   connection would otherwise pile up overlapping rounds until the pool
  *   is exhausted.
- * - **The timer belongs to the plugin's fiber.** `ctx.timer.interval`
- *   disposes with the fiber, so disabling the plugin stops the loop
- *   instead of leaving an orphan timer probing servers forever.
+ * - **The timer belongs to a Cordis fiber effect.** `TimerHost.interval`
+ *   registers a fiber effect (and `Monitor` also registers its stopper on
+ *   the plugin fiber), so disabling or unloading the plugin — or losing the
+ *   timer binding (`timer` or `std:timer`) — stops the loop instead of
+ *   leaving an orphan timer probing servers forever.
  * - **A failed round is not a fleet-wide alert.** If every host fails, the
  *   cause is almost always the local link or the pool, not fifty machines
  *   dying at once. The round is reported as a degraded round, and the

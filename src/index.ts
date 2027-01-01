@@ -14,11 +14,11 @@ import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
-import type {} from '@deepseek-ai/cordis-plugin-timer'
 import { SshEngine } from './engine.ts'
 import { DEFAULT_CONNECT_TIMEOUT_MS } from './engine/connection-pool.ts'
 import { makeRoutes } from './routes.ts'
 import { liveConnectionFence } from './connection-fence.ts'
+import { liveTimerHost } from './timer-source.ts'
 import { HostStore, type SecretProtector } from './store.ts'
 import { sshClusterTool, sshDownloadTool, sshExecTool, sshListTool, sshTunnelTool, sshUploadTool } from './tools.ts'
 import { Inspector } from './inspect/inspection.ts'
@@ -30,7 +30,7 @@ import { notifyAll, type NotifyChannel } from './alerting/notify.ts'
 import { renderAlertSummary } from './alerting/prompt-summary.ts'
 import { hubDeployTool } from './deploy/tools.ts'
 import { hubLogSearchTool } from './logs/tools.ts'
-import { Monitor } from './monitor/loop.ts'
+import { Monitor, type TimerHost } from './monitor/loop.ts'
 import { MetricStore, samplesFromRound } from './monitor/metrics.ts'
 import type { DeployRunRow, LogSearchRow } from './protocol.ts'
 import { mountOnce } from './mount-once.ts'
@@ -61,11 +61,12 @@ export const name = 'ssh'
 /**
  * Services required before the SSH surfaces can mount.
  *
- * `timer` is required rather than optional: the monitoring loop is armed
- * through it, and a plugin that silently fell back to a bare setInterval
- * would leave a probe timer running after the plugin unloaded. Requiring it
- * makes a profile without the timer service fail to activate this row
- * instead of leaking timers.
+ * The timer service (`timer` on DSH 0.2/0.3, `std:timer` on DSH 0.4+) is
+ * deliberately NOT listed here: neither name exists on the other release, so
+ * hard-injecting one stalls this fiber in `pending` there ("pending (waiting
+ * for service: timer)", issue #5). `liveTimerHost()` watches both names in
+ * child fibers instead, and a bare setInterval fallback is still avoided so
+ * probes never outlive the plugin.
  *
  * `connection` is listed as a *required* inject even though the route family
  * tolerates its absence: without it the composition cannot authenticate anyone,
@@ -81,7 +82,7 @@ export const name = 'ssh'
  * injects it in a child fiber and reads `connection` through that context;
  * see `connection-fence.ts`.
  */
-export const inject = ['webServer', 'tools', 'systemPrompt', 'timer', 'connection']
+export const inject = ['webServer', 'tools', 'systemPrompt', 'connection']
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -588,6 +589,48 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
   })
   let disposeRoutes: (() => void) | undefined
   let disposeMonitor: (() => void) | undefined
+  let getTimer: () => TimerHost | undefined = () => undefined
+
+  /**
+   * Reconcile the monitoring loop with the live config and timer binding.
+   *
+   * Idempotent: stops any previous interval before arming a new one, so neither
+   * a settings edit nor a timer-service restart can leave two timers probing
+   * the fleet at once. Runs from `sync()` and from `liveTimerHost`'s change
+   * callback (which fires once a child timer fiber activates or rebinds).
+   */
+  const syncMonitor = (): void => {
+    if (disposeMonitor !== undefined) {
+      disposeMonitor()
+      disposeMonitor = undefined
+    }
+    monitor.stop()
+    // FiberState.LOADING is 1 and ACTIVE is 2 (const enum, compared numerically).
+    // A child timer fiber's onChange can fire while this parent is still
+    // LOADING, where ctx.effect is valid; UNLOADING (5) is set before cleanup
+    // callbacks run, where registering an effect would throw INACTIVE_EFFECT.
+    if (ctx.fiber.uid === null || (ctx.fiber.state !== 1 && ctx.fiber.state !== 2)) return
+    if (!resolve().enabled || !readConfigField(config?.monitorEnabled, false)) return
+    const timer = getTimer()
+    if (timer === undefined) return
+    try {
+      // Start inside ctx.effect so arming the interval and attaching its
+      // disposer to this fiber are one step; if either timer or plugin fiber
+      // unloads concurrently and throws INACTIVE_EFFECT, Cordis rolls back
+      // any partial effect and we stay cleanly stopped (the binding's
+      // onChange will re-run this once a live timer exists again).
+      disposeMonitor = ctx.effect(() => {
+        monitor.start(timer)
+        // Stops the probing when the plugin fiber (or this effect) disposes,
+        // so an interval never outlives the plugin as an orphan timer.
+        return () => { monitor.stop() }
+      }, 'dsh-ssh: monitor')
+    } catch {
+      monitor.stop()
+      disposeMonitor = undefined
+    }
+  }
+  getTimer = liveTimerHost(ctx, syncMonitor)
 
   // Agent tools + their prompt sections.
   const recorder = new AuditRecorder(audit)
@@ -636,11 +679,14 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
     }
     // The loop is stopped before the surfaces are re-derived, so a settings
     // edit cannot leave the old interval running alongside a new one (two
-    // timers would double every probe against the fleet).
+    // timers would double every probe against the fleet). It is re-armed by
+    // syncMonitor once the new surfaces are registered (or stays stopped if
+    // the plugin or monitoring is disabled, or no timer service is bound yet).
     if (disposeMonitor !== undefined) {
       disposeMonitor()
       disposeMonitor = undefined
     }
+    monitor.stop()
     if (!value.enabled) return
     if (value.announceToAgent) {
       const guidance = visibleToolText(ctx.tools, SSH_TOOL_NAMES, SSH_GUIDANCE)
@@ -692,13 +738,7 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
     // Arm the monitoring loop last, so its first round runs against a fully
     // registered surface. A loop that starts before the tools exist would
     // record rounds no tool can read.
-    if (readConfigField(config?.monitorEnabled, false)) {
-      monitor.start(ctx.timer)
-      // The loop owns no effect of its own; this one carries the interval
-      // disposer onto the plugin fiber, so disabling the plugin stops the
-      // probing instead of leaving an orphan timer watching the fleet.
-      disposeMonitor = ctx.effect(() => () => { monitor.stop() }, 'dsh-ssh: monitor')
-    }
+    syncMonitor()
   }
 
   // A settings edit is committed into this instance's config references and

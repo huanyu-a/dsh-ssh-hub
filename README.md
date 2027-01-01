@@ -258,8 +258,12 @@ release-please 的 manifest 覆盖回来——它才是版本号的唯一来源�
 
 ## 监控与面板
 
-定时循环由 DSH 的 `timer` 服务驱动（`inject` 里是**硬依赖**：若允许 `setInterval` 兜底，
-插件卸载后探针定时器会泄漏）。
+定时循环由 DSH 的 timer 服务驱动，同时兼容 DSH 0.2/0.3 的 `timer` 与 DSH 0.4+ 的 `std:timer`
+（`cordis-plugin-timer` 1.4 起改名）。两者都**不**写进顶层 `inject` 硬依赖——任一名字在另一条版本线上不存在，
+硬注入会让整个插件一直停在 `pending`（issue #5）。插件改为在子 fiber 里分别监听这两个名字（没有对应服务的
+监听保持 pending，不影响主插件激活），优先使用 `std:timer`，并在 timer 服务晚加载或热重启时自动启停监控。
+仍然**不用裸 `setInterval` 兜底**：定时器挂在 Cordis fiber 的 `effect` 下，插件停用、卸载或 timer 服务下线时
+立即清理，不会泄漏探针定时器；若宿主没有任何 timer 服务，插件本身照常激活并提供 SSH/巡检/工具，监控循环保持未启动。
 
 一轮的行为边界：
 
