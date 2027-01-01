@@ -664,6 +664,12 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
     // connection ceiling before re-deriving the surfaces so connections opened
     // by the request that follows use the new value.
     engine.setConnectTimeout(readConfigField(config?.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS))
+    // Apply volatile monitor settings before re-arming so status(), alert
+    // windows and the next interval all use the edited interval / check list.
+    monitor.updateOptions({
+      intervalMs: readConfigField(config?.monitorIntervalMs, 60_000),
+      checks: parseCheckList(readConfigField(config?.monitorChecks, '')),
+    })
     const value = resolve()
     if (disposeSection !== undefined) {
       disposeSection()

@@ -321,6 +321,41 @@ describe('plugin entrypoint activation on DSH 0.4 vs 0.2/0.3 timer services', ()
     expect(timer.activeIntervals).toBe(0)
   })
 
+  it('re-arms the monitor with a new monitorIntervalMs after a settings volatile update', async () => {
+    isolatedDshHome()
+    const root = new Context()
+    const { tools } = await mountBaseServices(root)
+    const { timer } = await mountTimerProvider(root, MODERN_TIMER_SERVICE)
+
+    const config: ResolvedConfig = { enabled: true, monitorEnabled: true, monitorIntervalMs: 20_000 }
+    const pluginFiber = track(root.plugin({
+      name,
+      inject,
+      apply: (ctx: Context, cfg?: ResolvedConfig) => apply(ctx, cfg),
+    }, config))
+    await pluginFiber
+
+    await settle(() => timer.activeIntervals === 1)
+    expect(timer.delays).toContain(20_000)
+    const delaysBefore = timer.delays.length
+
+    // Edit monitorIntervalMs through the volatile-update path: old interval
+    // stops, exactly one new interval with the new delay is armed.
+    config.monitorIntervalMs = 45_000
+    root.emit('loader/volatile-update', [])
+    await settle(() => timer.activeIntervals === 1 && timer.delays.length > delaysBefore)
+    expect(timer.activeIntervals).toBe(1)
+    expect(timer.delays[timer.delays.length - 1]).toBe(45_000)
+
+    const hubMonitor = [...tools.tools.values()].find(t => (t as { name?: string }).name === 'hub_monitor') as { execute: (args?: Record<string, unknown>) => Promise<{ running: boolean; summary: string }> }
+    const report = await hubMonitor.execute({})
+    expect(report.running).toBe(true)
+    expect(report.summary).toContain('间隔 45s')
+
+    await pluginFiber.dispose()
+    expect(timer.activeIntervals).toBe(0)
+  })
+
   it('activates on a legacy host (only timer) and moves the loop across timer provider restarts', async () => {
     isolatedDshHome()
     const root = new Context()

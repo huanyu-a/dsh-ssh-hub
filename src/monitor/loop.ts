@@ -139,6 +139,26 @@ export class Monitor {
   }
 
   /**
+   * Apply volatile settings (`monitorIntervalMs`, `monitorChecks`) from a
+   * settings edit.
+   *
+   * `start()` reads `intervalMs` on the next start and `tick()` reads `checks`
+   * per round, so `status()` and alert windows see the new values immediately
+   * and the caller's stop/start reconciliation re-arms the interval with the
+   * new delay.
+   *
+   * @param update - new settings; omitted fields stay unchanged.
+   */
+  updateOptions(update: { intervalMs?: number; checks?: string[] }): void {
+    if (update.intervalMs !== undefined && Number.isFinite(update.intervalMs) && update.intervalMs > 0) {
+      this.options.intervalMs = update.intervalMs
+    }
+    if (update.checks !== undefined) {
+      this.options.checks = update.checks
+    }
+  }
+
+  /**
    * Run one round now.
    *
    * @returns the round's outcome, or undefined when a round was already in

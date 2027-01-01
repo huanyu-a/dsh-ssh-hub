@@ -242,8 +242,8 @@ release-please 的 manifest 覆盖回来——它才是版本号的唯一来源�
 | `encryptCredentials` | `false` | 是否加密凭据落盘 |
 | `auditEnabled` | `true` | 是否写审计日志 |
 | `monitorEnabled` | `false` | 是否启动定时监控循环 |
-| `monitorIntervalMs` | `60000` | 监控间隔（10000–3600000） |
-| `monitorChecks` | `""` | 逗号分隔的巡检项；空 = 全部 |
+| `monitorIntervalMs` | `60000` | 监控间隔（10000–3600000，改后自动按新间隔重排定时器） |
+| `monitorChecks` | `""` | 逗号分隔的巡检项；空 = 全部（改后下一轮即生效） |
 
 > **`monitorEnabled` 默认关闭**。一个插件刚加载就自主探测你所有服务器的定时器是个惊喜，
 > 不是功能。开启是显式决策。未开启时面板与 `hub_monitor` 都会明说"没有东西在检查"，

@@ -131,6 +131,48 @@ describe('Monitor.start', () => {
   })
 })
 
+describe('Monitor.updateOptions', () => {
+  it('updates the reported interval and applies the new delay on re-start', () => {
+    const timer = new FakeTimer()
+    const { inspector } = fakeInspector(roundWithBreach())
+    const alerts = new AlertEngine(join(mkdtempSync(join(tmpdir(), 'dsh-alert-')), 'alerts.json'))
+    const monitor = new Monitor(fakeEngine('95'), inspector, alerts, [], {
+      intervalMs: 30_000, rules: RULES, targets: () => ['h1'],
+    })
+    monitor.start(timer)
+    expect(monitor.status().intervalMs).toBe(30_000)
+
+    monitor.updateOptions({ intervalMs: 45_000 })
+    expect(monitor.status().intervalMs).toBe(45_000)
+
+    // Invalid values are ignored rather than arming a zero/NaN interval.
+    monitor.updateOptions({ intervalMs: 0 })
+    monitor.updateOptions({ intervalMs: Number.NaN })
+    expect(monitor.status().intervalMs).toBe(45_000)
+
+    monitor.stop()
+    monitor.start(timer)
+    expect(timer.delay).toBe(45_000)
+    monitor.stop()
+  })
+
+  it('uses the updated checks list on the next round', async () => {
+    const timer = new FakeTimer()
+    const { inspector } = fakeInspector(roundWithBreach())
+    const runSpy = vi.spyOn(inspector, 'run')
+    const alerts = new AlertEngine(join(mkdtempSync(join(tmpdir(), 'dsh-alert-')), 'alerts.json'))
+    const monitor = new Monitor(fakeEngine('95'), inspector, alerts, [], {
+      intervalMs: 30_000, checks: undefined, rules: RULES, targets: () => ['h1'],
+    })
+    await monitor.tick()
+    expect(runSpy.mock.calls[0]?.[2]).toBeUndefined()
+
+    monitor.updateOptions({ checks: ['disk-usage'] })
+    await monitor.tick()
+    expect(runSpy.mock.calls[1]?.[2]).toEqual(['disk-usage'])
+  })
+})
+
 describe('Monitor.tick', () => {
   it('runs a round and reports the breach count', async () => {
     const { inspector } = fakeInspector(roundWithBreach())
